@@ -9,6 +9,8 @@ Highlights:
 - Per-node concurrency limits and latency EWMA
 - Retry on a different RPC endpoint
 - Partial batch recovery for missing / failed RPC items
+- Single-request fallback when RPC providers reject JSON-RPC batches
+- Exact uint256 balance conversion without Decimal precision loss
 - Thread-local HTTP sessions with connection pooling
 - Bounded producer/worker/writer pipeline
 - Streaming JSONL output and durable resume index
@@ -28,6 +30,7 @@ import argparse
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import random
@@ -35,11 +38,11 @@ import signal
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import asdict, dataclass
-from decimal import Decimal, ROUND_DOWN
+from dataclasses import dataclass
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
@@ -47,8 +50,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from web3 import Web3
 
-WEI = Decimal("1000000000000000000")
-ETH_QUANT = Decimal("0.000000000000000001")
+WEI_PER_ETH = 10**18
 
 DEFAULT_BATCH_SIZE = 50
 DEFAULT_WORKERS = 40
@@ -117,12 +119,18 @@ class BalanceResult:
         return self.error is None and self.balance_wei is not None
 
     def dump(self) -> dict:
-        data = asdict(self)
-        if self.balance_eth is not None:
-            data["balance_eth"] = str(
-                self.balance_eth.quantize(ETH_QUANT, rounding=ROUND_DOWN)
-            )
-        return data
+        # Avoid dataclasses.asdict's recursive deep-copy cost for each wallet.
+        return {
+            "address": self.address,
+            "balance_wei": self.balance_wei,
+            "balance_eth": (
+                format(self.balance_eth, ".18f") if self.balance_eth is not None else None
+            ),
+            "error": self.error,
+            "latency_ms": self.latency_ms,
+            "node": self.node,
+            "attempts": self.attempts,
+        }
 
 
 @dataclass(slots=True)
@@ -141,6 +149,14 @@ class NodeState:
 
 class NodeUnavailable(RuntimeError):
     pass
+
+
+def is_rate_limit_error(code: object, message: str) -> bool:
+    text = message.lower()
+    return code in (-32005, 429) or any(
+        marker in text
+        for marker in ("rate limit", "too many requests", "quota exceeded", "rpc_error[-32005]")
+    )
 
 
 class BatchTransportError(RuntimeError):
@@ -260,9 +276,12 @@ class NodeManager:
                     state.score += 3.0
                     cooldown = BASE_COOLDOWN_SEC * min(state.fail_streak, 5)
 
-                if cooldown_hint is not None:
-                    cooldown = max(cooldown, cooldown_hint)
-                state.cooldown_until = monotonic() + min(MAX_COOLDOWN_SEC, cooldown) + random.random()
+                # Cap our own exponential backoff, but honor longer server-specified
+                # Retry-After delays instead of retrying before the provider permits it.
+                cooldown = min(MAX_COOLDOWN_SEC, cooldown)
+                if cooldown_hint is not None and math.isfinite(cooldown_hint):
+                    cooldown = max(cooldown, max(0.0, cooldown_hint))
+                state.cooldown_until = monotonic() + cooldown + random.random()
 
             self._cv.notify_all()
 
@@ -306,7 +325,9 @@ def mask_url(url: str) -> str:
             return url[:24] + ("..." if len(url) > 24 else "")
 
         host = parts.hostname or ""
-        if parts.port:
+        if ":" in host:  # Bracket IPv6 literals in displayed URLs.
+            host = f"[{host}]"
+        if parts.port is not None:
             host = f"{host}:{parts.port}"
         netloc = f"***@{host}" if parts.username or parts.password else host
         path = "/..." if parts.path not in {"", "/"} else parts.path
@@ -470,13 +491,20 @@ def parse_rpc_item(item: object, address: str) -> BalanceResult:
         return BalanceResult(address, None, None, "BAD_RPC_RESULT", 0.0)
 
     try:
+        # eth_getBalance returns an unsigned 256-bit JSON-RPC quantity.
+        if len(raw) < 3 or len(raw) > 66:
+            raise ValueError("out-of-range quantity")
         wei = int(raw, 16)
-        if wei < 0:
-            raise ValueError("negative balance")
+        if not 0 <= wei < 2**256:
+            raise ValueError("out-of-range balance")
     except ValueError:
         return BalanceResult(address, None, None, f"BAD_HEX_BALANCE: {raw[:80]}", 0.0)
 
-    return BalanceResult(address, wei, Decimal(wei) / WEI, None, 0.0)
+    # Decimal division uses the process-wide precision (28 digits by default),
+    # which silently loses wei for large balances. Construct the exact value.
+    whole, fraction = divmod(wei, WEI_PER_ETH)
+    eth = Decimal(f"{whole}.{fraction:018d}")
+    return BalanceResult(address, wei, eth, None, 0.0)
 
 
 def _retry_after_seconds(response: requests.Response) -> Optional[float]:
@@ -486,7 +514,8 @@ def _retry_after_seconds(response: requests.Response) -> Optional[float]:
         return None
 
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
+        return max(0.0, seconds) if math.isfinite(seconds) else None
     except ValueError:
         pass
 
@@ -516,7 +545,10 @@ def _call_rpc_batch_once(
         for index, address in enumerate(addresses)
     ]
 
-    response = get_session(user_agent).post(node, json=payload, timeout=timeout)
+    # A single request uses standard JSON-RPC object form. This also lets a
+    # rejected batch recursively split down to providers without batch support.
+    request_payload = payload[0] if len(payload) == 1 else payload
+    response = get_session(user_agent).post(node, json=request_payload, timeout=timeout)
     status = response.status_code
     if status >= 400:
         snippet = response.text[:240].replace("\n", " ")
@@ -534,29 +566,48 @@ def _call_rpc_batch_once(
         raise BatchTransportError(f"BAD_JSON: {snippet}") from exc
 
     if isinstance(data, dict):
+        if len(addresses) == 1:
+            # For an ordinary single JSON-RPC call, a per-request error is not
+            # a batch-wide transport failure. Retry the item on another node.
+            if data.get("id") == 0:
+                return [parse_rpc_item(data, addresses[0])]
+            if "error" not in data:
+                return [BalanceResult(addresses[0], None, None, "MISSING_RPC_RESPONSE", 0.0)]
+            # An error with a null/missing ID applies to the request as a whole.
         error = data.get("error")
         if isinstance(error, dict):
+            code = error.get("code")
+            message = str(error.get("message", ""))[:200]
             raise BatchTransportError(
-                f"RPC_BATCH_ERROR[{error.get('code')}]: {str(error.get('message', ''))[:200]}"
+                f"RPC_BATCH_ERROR[{code}]: {message}",
+                rate_limited=is_rate_limit_error(code, message),
+                retry_after=_retry_after_seconds(response),
             )
         raise BatchTransportError("UNEXPECTED_JSON_OBJECT")
     if not isinstance(data, list):
         raise BatchTransportError("UNEXPECTED_JSON_TYPE")
 
     mapping: Dict[int, object] = {}
+    duplicate_ids: Set[int] = set()
     for item in data:
         if not isinstance(item, dict):
             continue
         item_id = item.get("id")
-        if type(item_id) is int and 0 <= item_id < len(addresses) and item_id not in mapping:
-            mapping[item_id] = item
+        if type(item_id) is int and 0 <= item_id < len(addresses):
+            if item_id in mapping:
+                duplicate_ids.add(item_id)
+            else:
+                mapping[item_id] = item
 
-    return [
-        parse_rpc_item(mapping.get(index), address)
-        if index in mapping
-        else BalanceResult(address, None, None, "MISSING_RPC_RESPONSE", 0.0)
-        for index, address in enumerate(addresses)
-    ]
+    results: List[BalanceResult] = []
+    for index, address in enumerate(addresses):
+        if index in duplicate_ids:
+            results.append(BalanceResult(address, None, None, "DUPLICATE_RPC_RESPONSE", 0.0))
+        elif index in mapping:
+            results.append(parse_rpc_item(mapping[index], address))
+        else:
+            results.append(BalanceResult(address, None, None, "MISSING_RPC_RESPONSE", 0.0))
+    return results
 
 
 def call_rpc_batch(
@@ -578,6 +629,11 @@ def call_rpc_batch(
                 or "request entity too large" in text
                 or "batch limit" in text
                 or "too many requests in batch" in text
+                or "batch too large" in text
+                or "batch requests are not supported" in text
+                or "batch requests not supported" in text
+                or "batch is not supported" in text
+                or "maximum batch size" in text
             )
         )
         if not split_candidate:
@@ -637,9 +693,16 @@ def fetch_batch(
                     retry_addresses.append(result.address)
                     last_error = result.error or "RPC_ITEM_ERROR"
 
-            # The transport worked. A node with partial item errors is only mildly penalized
-            # by retrying those items elsewhere; it is not circuit-broken as a dead endpoint.
-            node_ok = True
+            # A response with *no* successful items is not a healthy endpoint:
+            # this includes RPC providers that return per-item rate-limit errors.
+            # Partial failures are retried elsewhere without circuit-breaking a
+            # node that successfully served other addresses in the same batch.
+            node_ok = len(retry_addresses) < len(results)
+            if not node_ok:
+                rate_limited = any(
+                    result.error is not None and is_rate_limit_error(None, result.error)
+                    for result in results
+                )
             pending = retry_addresses
 
         except requests.HTTPError as exc:
@@ -732,10 +795,19 @@ def load_done(out_path: Path, done_path: Path) -> Set[str]:
             for line in handle:
                 try:
                     obj = json.loads(line)
+                    if not isinstance(obj, dict):
+                        continue
                     address = obj.get("address")
-                    if obj.get("error") is None and address and Web3.is_address(address):
+                    balance = obj.get("balance_wei")
+                    if (
+                        obj.get("error") is None
+                        and type(balance) is int
+                        and balance >= 0
+                        and isinstance(address, str)
+                        and Web3.is_address(address)
+                    ):
                         done.add(Web3.to_checksum_address(address))
-                except (ValueError, TypeError, json.JSONDecodeError):
+                except (ValueError, TypeError):
                     continue
     return done
 
@@ -755,6 +827,8 @@ def _fetch_chain_id(
         raise RuntimeError("BAD_JSON") from exc
     if not isinstance(data, dict):
         raise RuntimeError("BAD_CHAIN_ID_RESPONSE")
+    if data.get("id") != 1:
+        raise RuntimeError("BAD_CHAIN_ID_RESPONSE_ID")
     if "error" in data:
         err = data.get("error")
         if isinstance(err, dict):
@@ -766,7 +840,10 @@ def _fetch_chain_id(
     if not isinstance(raw, str) or not raw.startswith("0x"):
         raise RuntimeError("BAD_CHAIN_ID_RESULT")
     try:
-        return int(raw, 16)
+        chain_id = int(raw, 16)
+        if chain_id <= 0:
+            raise ValueError("chain ID must be positive")
+        return chain_id
     except ValueError as exc:
         raise RuntimeError("BAD_CHAIN_ID_HEX") from exc
 
@@ -794,7 +871,7 @@ def preflight_nodes(
             executor.submit(_fetch_chain_id, node, timeout, user_agent): node
             for node in nodes
         }
-        for future, node in list((future, future_to_node[future]) for future in future_to_node):
+        for future, node in future_to_node.items():
             try:
                 results[node] = future.result()
             except Exception as exc:
@@ -848,8 +925,17 @@ def parse_nodes(raw: str) -> List[str]:
         node = item.strip()
         if not node:
             continue
-        parts = urlsplit(node)
-        if parts.scheme not in {"http", "https"} or not parts.netloc or not parts.hostname or parts.fragment:
+        try:
+            parts = urlsplit(node)
+            valid = (
+                parts.scheme in {"http", "https"}
+                and bool(parts.netloc and parts.hostname)
+                and parts.port != 0
+                and not parts.fragment
+            )
+        except ValueError:  # Invalid port or malformed IPv6 address.
+            valid = False
+        if not valid:
             raise ValueError(f"Invalid RPC URL: {mask_url(node)}")
         nodes.append(node)
     return list(dict.fromkeys(nodes))
@@ -882,6 +968,10 @@ def validate_args(args: argparse.Namespace, node_count: int) -> None:
         raise SystemExit("--node-concurrency must be >= 1")
     if not (0 < args.connect_timeout < float("inf")) or not (0 < args.read_timeout < float("inf")):
         raise SystemExit("timeouts must be > 0")
+    if args.expected_chain_id is not None and args.expected_chain_id <= 0:
+        raise SystemExit("--expected-chain-id must be > 0")
+    if args.skip_node_preflight and args.expected_chain_id is not None:
+        raise SystemExit("--expected-chain-id requires RPC node preflight")
     if args.max_inflight < args.workers:
         logging.warning("--max-inflight is below --workers; effective parallelism will be limited")
     theoretical = node_count * args.node_concurrency
@@ -928,7 +1018,12 @@ def run(
     )
 
     logging.info("RPC nodes: %d", len(nodes))
-    logging.info("Input unique wallets: %d | already done: %d | remaining: %d", len(addresses), len(already_done), total)
+    logging.info(
+        "Input unique wallets: %d | already done: %d | remaining: %d",
+        len(addresses),
+        len(addresses) - total,
+        total,
+    )
     logging.info(
         "Workers: %d | batch: %d | max_inflight: %d | per-node limit: %d",
         workers,
@@ -956,6 +1051,7 @@ def run(
     batches = iter(batched(remaining, batch_size))
     futures: Set[Future[List[BalanceResult]]] = set()
     exhausted = False
+    worker_failed = False
     last_progress = monotonic()
     executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rpc")
 
@@ -989,6 +1085,7 @@ def run(
                     results = future.result()
                 except Exception:
                     logging.exception("Unexpected worker failure")
+                    worker_failed = True
                     stop_event.set()
                     node_mgr.wake_all()
                     continue
@@ -1035,7 +1132,10 @@ def run(
     )
     logging.info("Node stats: %s", json.dumps(node_mgr.snapshot(), ensure_ascii=False))
 
-    if stop_event.is_set() and done < total:
+    if worker_failed:
+        logging.error("A worker crashed. Unfinished addresses can be retried on the next run.")
+        return 1
+    if done < total:
         logging.warning("Stopped early. Resume by running the same command again.")
         return 130
     return 1 if errors else 0
@@ -1110,15 +1210,6 @@ def main() -> int:
 
     timeout = (args.connect_timeout, args.read_timeout)
     validate_args(args, len(nodes))
-    if not args.skip_node_preflight:
-        nodes = preflight_nodes(
-            nodes,
-            timeout=timeout,
-            user_agent=args.user_agent,
-            expected_chain_id=args.expected_chain_id,
-        )
-
-    validate_args(args, len(nodes))
 
     input_path = Path(args.input)
     output_path = Path(args.output)
@@ -1137,6 +1228,16 @@ def main() -> int:
     addresses = load_addresses(input_path)
     if not addresses:
         raise SystemExit("No valid Ethereum addresses found")
+
+    # Validate local inputs before spending time on network preflight.
+    if not args.skip_node_preflight:
+        nodes = preflight_nodes(
+            nodes,
+            timeout=timeout,
+            user_agent=args.user_agent,
+            expected_chain_id=args.expected_chain_id,
+        )
+    validate_args(args, len(nodes))
 
     return run(
         nodes=nodes,
