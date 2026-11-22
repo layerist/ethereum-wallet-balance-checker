@@ -43,8 +43,8 @@ from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Set, Tuple
-from urllib.parse import urlsplit, urlunsplit
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -144,6 +144,7 @@ class NodeState:
     rate_limit_count: int = 0
     inflight: int = 0
     current_limit: int = 1
+    batch_limit: Optional[int] = None
     ewma_latency_ms: Optional[float] = None
 
 
@@ -155,7 +156,10 @@ def is_rate_limit_error(code: object, message: str) -> bool:
     text = message.lower()
     return code in (-32005, 429) or any(
         marker in text
-        for marker in ("rate limit", "too many requests", "quota exceeded", "rpc_error[-32005]")
+        for marker in (
+            "rate limit", "rate exceeded", "request limit", "too many requests",
+            "quota exceeded", "throttl", "rpc_error[-32005]", "rpc_error[429]",
+        )
     )
 
 
@@ -247,7 +251,9 @@ class NodeManager:
                 else:
                     state.ewma_latency_ms = state.ewma_latency_ms * 0.80 + latency_ms * 0.20
 
-            if success:
+            # A batch can return both valid balances and per-item rate limits.
+            # Keep its successful balances, but still throttle the endpoint.
+            if success and not rate_limited:
                 state.success_count += 1
                 state.success_streak += 1
                 state.fail_streak = 0
@@ -285,6 +291,19 @@ class NodeManager:
 
             self._cv.notify_all()
 
+    def batch_limit(self, node: str) -> Optional[int]:
+        with self._cv:
+            return self.state[node].batch_limit
+
+    def note_batch_rejected(self, node: str, size: int) -> None:
+        # Remember a conservative working size. Otherwise batch-incompatible
+        # providers reject every future batch before it gets split again.
+        with self._cv:
+            state = self.state[node]
+            reduced = max(1, size // 2)
+            if state.batch_limit is None or reduced < state.batch_limit:
+                state.batch_limit = reduced
+
     def wake_all(self) -> None:
         with self._cv:
             self._cv.notify_all()
@@ -307,6 +326,7 @@ class NodeManager:
                     "429": state.rate_limit_count,
                     "inflight": state.inflight,
                     "limit": state.current_limit,
+                    "batch_limit": state.batch_limit,
                     "latency_ms": (
                         round(state.ewma_latency_ms, 1)
                         if state.ewma_latency_ms is not None
@@ -331,10 +351,44 @@ def mask_url(url: str) -> str:
             host = f"{host}:{parts.port}"
         netloc = f"***@{host}" if parts.username or parts.password else host
         path = "/..." if parts.path not in {"", "/"} else parts.path
-        return urlunsplit((parts.scheme, netloc, path, "", ""))
+        display = urlunsplit((parts.scheme, netloc, path, "", ""))
+        # Different API keys or paths on one host must not overwrite each other
+        # in diagnostics; show a stable identifier without exposing secrets.
+        if parts.username or parts.password or parts.query or parts.path not in {"", "/"}:
+            digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:8]
+            display += f" [id:{digest}]"
+        return display
     except Exception:
         digest = hashlib.sha256(url.encode("utf-8", errors="replace")).hexdigest()[:8]
         return f"rpc:{digest}"
+
+
+def safe_rpc_error(message: object, node: str) -> str:
+    """Redact endpoint URLs and credentials echoed in RPC error messages."""
+    text = str(message)
+    try:
+        parts = urlsplit(node)
+        masked = mask_url(node)
+        # Providers may echo a URL without its scheme (Host + request path).
+        resource = parts.netloc + parts.path
+        if parts.query:
+            resource += "?" + parts.query
+        for value in (node, resource):
+            if value:
+                text = text.replace(value, masked)
+        # Some providers echo only an API token, not the URL containing it.
+        credentials = [parts.username, parts.password]
+        credentials.extend(
+            pair.partition("=")[2] for pair in parts.query.split("&") if "=" in pair
+        )
+        for value in credentials:
+            if value:
+                for spelling in (value, unquote(value)):
+                    if len(spelling) >= 4:
+                        text = text.replace(spelling, "***")
+    except ValueError:
+        text = text.replace(node, mask_url(node))
+    return text
 
 
 class Writer:
@@ -418,7 +472,7 @@ class Writer:
                 for result in batch:
                     should_write_output = (
                         (result.ok and (not self.nonzero_only or (result.balance_wei or 0) > 0))
-                        or (not result.ok and self.write_errors)
+                        or (not result.ok and self.write_errors and not self.nonzero_only)
                     )
                     if should_write_output:
                         out_f.write(json.dumps(result.dump(), ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -474,7 +528,7 @@ class Stats:
             return done, self.ok, self.errors, speed, eta
 
 
-def parse_rpc_item(item: object, address: str) -> BalanceResult:
+def parse_rpc_item(item: object, address: str, node: Optional[str] = None) -> BalanceResult:
     if not isinstance(item, dict):
         return BalanceResult(address, None, None, "INVALID_RPC_ITEM", 0.0)
 
@@ -482,9 +536,11 @@ def parse_rpc_item(item: object, address: str) -> BalanceResult:
         error = item.get("error")
         if isinstance(error, dict):
             code = error.get("code")
-            message = str(error.get("message", "RPC_ERROR"))[:300]
+            message = str(error.get("message", "RPC_ERROR"))
+            message = (safe_rpc_error(message, node) if node else message)[:300]
             return BalanceResult(address, None, None, f"RPC_ERROR[{code}]: {message}", 0.0)
-        return BalanceResult(address, None, None, f"RPC_ERROR: {str(error)[:300]}", 0.0)
+        message = safe_rpc_error(error, node) if node else str(error)
+        return BalanceResult(address, None, None, f"RPC_ERROR: {message[:300]}", 0.0)
 
     raw = item.get("result")
     if not isinstance(raw, str) or not raw.startswith("0x"):
@@ -551,7 +607,7 @@ def _call_rpc_batch_once(
     response = get_session(user_agent).post(node, json=request_payload, timeout=timeout)
     status = response.status_code
     if status >= 400:
-        snippet = response.text[:240].replace("\n", " ")
+        snippet = safe_rpc_error(response.text[:240].replace("\n", " "), node)
         raise BatchTransportError(
             f"HTTP_{status}: {snippet}",
             rate_limited=status == 429,
@@ -562,22 +618,22 @@ def _call_rpc_batch_once(
     try:
         data = response.json()
     except (ValueError, json.JSONDecodeError) as exc:
-        snippet = response.text[:200].replace("\n", " ")
+        snippet = safe_rpc_error(response.text[:200].replace("\n", " "), node)
         raise BatchTransportError(f"BAD_JSON: {snippet}") from exc
 
     if isinstance(data, dict):
         if len(addresses) == 1:
             # For an ordinary single JSON-RPC call, a per-request error is not
             # a batch-wide transport failure. Retry the item on another node.
-            if data.get("id") == 0:
-                return [parse_rpc_item(data, addresses[0])]
+            if type(data.get("id")) is int and data["id"] == 0:
+                return [parse_rpc_item(data, addresses[0], node)]
             if "error" not in data:
                 return [BalanceResult(addresses[0], None, None, "MISSING_RPC_RESPONSE", 0.0)]
             # An error with a null/missing ID applies to the request as a whole.
         error = data.get("error")
         if isinstance(error, dict):
             code = error.get("code")
-            message = str(error.get("message", ""))[:200]
+            message = safe_rpc_error(error.get("message", ""), node)[:200]
             raise BatchTransportError(
                 f"RPC_BATCH_ERROR[{code}]: {message}",
                 rate_limited=is_rate_limit_error(code, message),
@@ -604,7 +660,7 @@ def _call_rpc_batch_once(
         if index in duplicate_ids:
             results.append(BalanceResult(address, None, None, "DUPLICATE_RPC_RESPONSE", 0.0))
         elif index in mapping:
-            results.append(parse_rpc_item(mapping[index], address))
+            results.append(parse_rpc_item(mapping[index], address, node))
         else:
             results.append(BalanceResult(address, None, None, "MISSING_RPC_RESPONSE", 0.0))
     return results
@@ -616,7 +672,21 @@ def call_rpc_batch(
     timeout: Tuple[float, float],
     user_agent: str,
     block_tag: str,
+    *,
+    batch_limit: Optional[int] = None,
+    on_split: Optional[Callable[[int], None]] = None,
 ) -> List[BalanceResult]:
+    if batch_limit is not None and len(addresses) > batch_limit:
+        results: List[BalanceResult] = []
+        for start in range(0, len(addresses), batch_limit):
+            results.extend(
+                call_rpc_batch(
+                    node, addresses[start : start + batch_limit], timeout,
+                    user_agent, block_tag, on_split=on_split,
+                )
+            )
+        return results
+
     try:
         return _call_rpc_batch_once(node, addresses, timeout, user_agent, block_tag)
     except BatchTransportError as exc:
@@ -639,9 +709,15 @@ def call_rpc_batch(
         if not split_candidate:
             raise
 
+        if on_split is not None:
+            on_split(len(addresses))
         middle = len(addresses) // 2
-        left = call_rpc_batch(node, addresses[:middle], timeout, user_agent, block_tag)
-        right = call_rpc_batch(node, addresses[middle:], timeout, user_agent, block_tag)
+        left = call_rpc_batch(
+            node, addresses[:middle], timeout, user_agent, block_tag, on_split=on_split
+        )
+        right = call_rpc_batch(
+            node, addresses[middle:], timeout, user_agent, block_tag, on_split=on_split
+        )
         return left + right
 
 
@@ -656,6 +732,7 @@ def fetch_batch(
 ) -> List[BalanceResult]:
     pending = list(addresses)
     completed: Dict[str, BalanceResult] = {}
+    last_errors: Dict[str, str] = {}
     tried_nodes: Set[str] = set()
     last_error = "UNKNOWN"
 
@@ -677,9 +754,18 @@ def fetch_batch(
         rate_limited = False
         server_error = False
         cooldown_hint: Optional[float] = None
+        request_failed = False
 
         try:
-            results = call_rpc_batch(node, pending, timeout, user_agent, block_tag)
+            results = call_rpc_batch(
+                node, pending, timeout, user_agent, block_tag,
+                batch_limit=node_mgr.batch_limit(node),
+                on_split=lambda size: node_mgr.note_batch_rejected(node, size),
+            )
+            if len(results) != len(pending) or any(
+                result.address != address for result, address in zip(results, pending)
+            ):
+                raise BatchTransportError("INVALID_BATCH_RESPONSE_MAPPING")
             latency_ms = (monotonic() - started) * 1000.0
 
             retry_addresses: List[str] = []
@@ -689,38 +775,46 @@ def fetch_batch(
                 result.attempts = attempt
                 if result.ok:
                     completed[result.address] = result
+                    last_errors.pop(result.address, None)
                 else:
                     retry_addresses.append(result.address)
                     last_error = result.error or "RPC_ITEM_ERROR"
+                    last_errors[result.address] = last_error
 
             # A response with *no* successful items is not a healthy endpoint:
             # this includes RPC providers that return per-item rate-limit errors.
-            # Partial failures are retried elsewhere without circuit-breaking a
-            # node that successfully served other addresses in the same batch.
+            # Partial failures are retried elsewhere. Rate-limited partial
+            # responses also reduce concurrency to avoid repeated throttling.
             node_ok = len(retry_addresses) < len(results)
-            if not node_ok:
-                rate_limited = any(
-                    result.error is not None and is_rate_limit_error(None, result.error)
-                    for result in results
-                )
+            rate_limited = any(
+                result.error is not None and is_rate_limit_error(None, result.error)
+                for result in results
+            )
             pending = retry_addresses
 
         except requests.HTTPError as exc:
+            request_failed = True
             status = exc.response.status_code if exc.response is not None else None
             rate_limited = status == 429
             server_error = status is not None and 500 <= status <= 599
             last_error = f"HTTP_{status}" if status else "HTTP_ERROR"
         except (requests.Timeout, requests.ConnectionError) as exc:
+            request_failed = True
             server_error = True
             last_error = type(exc).__name__
         except BatchTransportError as exc:
+            request_failed = True
             rate_limited = exc.rate_limited
             server_error = exc.server_error
             cooldown_hint = exc.retry_after
             last_error = str(exc)[:300]
         except Exception as exc:
-            last_error = f"{type(exc).__name__}: {str(exc)[:240]}"
+            request_failed = True
+            last_error = f"{type(exc).__name__}: {safe_rpc_error(exc, node)[:240]}"
         finally:
+            if request_failed:
+                for address in pending:
+                    last_errors[address] = last_error
             latency_ms = (monotonic() - started) * 1000.0
             node_mgr.release_node(
                 node,
@@ -744,7 +838,7 @@ def fetch_batch(
                 address=address,
                 balance_wei=None,
                 balance_eth=None,
-                error=f"FAILED_AFTER_{max_retries}_ATTEMPTS: {last_error}",
+                error=f"FAILED_AFTER_{max_retries}_ATTEMPTS: {last_errors.get(address, last_error)}",
                 latency_ms=0.0,
                 node=None,
                 attempts=max_retries,
@@ -827,15 +921,15 @@ def _fetch_chain_id(
         raise RuntimeError("BAD_JSON") from exc
     if not isinstance(data, dict):
         raise RuntimeError("BAD_CHAIN_ID_RESPONSE")
-    if data.get("id") != 1:
+    if type(data.get("id")) is not int or data["id"] != 1:
         raise RuntimeError("BAD_CHAIN_ID_RESPONSE_ID")
     if "error" in data:
         err = data.get("error")
         if isinstance(err, dict):
             raise RuntimeError(
-                f"RPC_ERROR[{err.get('code')}]: {str(err.get('message', ''))[:160]}"
+                f"RPC_ERROR[{err.get('code')}]: {safe_rpc_error(err.get('message', ''), node)[:160]}"
             )
-        raise RuntimeError(f"RPC_ERROR: {str(err)[:160]}")
+        raise RuntimeError(f"RPC_ERROR: {safe_rpc_error(err, node)[:160]}")
     raw = data.get("result")
     if not isinstance(raw, str) or not raw.startswith("0x"):
         raise RuntimeError("BAD_CHAIN_ID_RESULT")
@@ -875,7 +969,7 @@ def preflight_nodes(
             try:
                 results[node] = future.result()
             except Exception as exc:
-                failures[node] = f"{type(exc).__name__}: {str(exc)[:180]}"
+                failures[node] = f"{type(exc).__name__}: {safe_rpc_error(exc, node)[:180]}"
 
     if not results:
         details = "; ".join(f"{mask_url(node)}={reason}" for node, reason in failures.items())
@@ -1164,7 +1258,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--done-index", default=None, help="Resume index; default is OUTPUT.done")
     parser.add_argument("--fsync", action="store_true", help="fsync output/index after each writer flush")
     parser.add_argument("--no-error-output", action="store_true", help="Do not write failed records to JSONL")
-    parser.add_argument("--nonzero-only", action="store_true", help="Write only successful non-zero balances")
+    parser.add_argument("--nonzero-only", action="store_true", help="Write only successful non-zero balances (omit errors)")
     parser.add_argument(
         "--block-tag",
         default="latest",
