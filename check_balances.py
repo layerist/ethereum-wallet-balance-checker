@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Ethereum Wallet Balance Checker v4
+Ethereum Wallet Balance Checker v4.1
 
 Reliable high-throughput Ethereum balance checker using JSON-RPC batch requests.
 
@@ -8,12 +8,12 @@ Highlights:
 - Multiple RPC endpoints with adaptive scoring and circuit breaking
 - Per-node concurrency limits and latency EWMA
 - Retry on a different RPC endpoint
-- Partial batch recovery for missing / failed RPC items
+- Partial batch recovery for missing / failed RPC items and interrupted split batches
 - Single-request fallback when RPC providers reject JSON-RPC batches
 - Exact uint256 balance conversion without Decimal precision loss
 - Thread-local HTTP sessions with connection pooling
 - Bounded producer/worker/writer pipeline
-- Streaming JSONL output and durable resume index
+- Streaming JSONL output, interrupted-tail repair, and ordered resume-index commits
 - Graceful Ctrl+C shutdown without inventing failed records
 - RPC chain-id preflight prevents mixing nodes from different networks
 - Retry-After supports both seconds and HTTP-date values
@@ -34,9 +34,11 @@ import math
 import os
 import queue
 import random
+import re
 import signal
 import threading
 import time
+from collections import deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from decimal import Decimal
@@ -62,7 +64,7 @@ DEFAULT_NODE_CONCURRENCY = 8
 
 BASE_COOLDOWN_SEC = 1.5
 MAX_COOLDOWN_SEC = 90.0
-HTTP_POOL_SIZE = 64
+HTTP_POOL_SIZE = 16
 PROGRESS_EVERY_SEC = 5.0
 WRITER_FLUSH_EVERY_LINES = 250
 WRITER_FLUSH_EVERY_SEC = 2.0
@@ -87,7 +89,7 @@ def get_session(user_agent: str) -> requests.Session:
         session = requests.Session()
         adapter = HTTPAdapter(
             pool_connections=HTTP_POOL_SIZE,
-            pool_maxsize=HTTP_POOL_SIZE,
+            pool_maxsize=1,  # Each session belongs to one thread.
             max_retries=0,
             pool_block=True,
         )
@@ -113,6 +115,7 @@ class BalanceResult:
     latency_ms: float
     node: Optional[str] = None
     attempts: int = 1
+    retry_after: Optional[float] = None  # Internal transport metadata; not serialized.
 
     @property
     def ok(self) -> bool:
@@ -176,6 +179,7 @@ class BatchTransportError(RuntimeError):
         self.rate_limited = rate_limited
         self.server_error = server_error
         self.retry_after = retry_after
+        self.partial_results: List[BalanceResult] = []
 
 
 class NodeManager:
@@ -185,7 +189,7 @@ class NodeManager:
         if per_node_limit < 1:
             raise ValueError("per_node_limit must be >= 1")
 
-        self.nodes = list(nodes)
+        self.nodes = list(dict.fromkeys(nodes))
         self.per_node_limit = per_node_limit
         self.state: Dict[str, NodeState] = {
             node: NodeState(current_limit=per_node_limit) for node in self.nodes
@@ -287,7 +291,9 @@ class NodeManager:
                 cooldown = min(MAX_COOLDOWN_SEC, cooldown)
                 if cooldown_hint is not None and math.isfinite(cooldown_hint):
                     cooldown = max(cooldown, max(0.0, cooldown_hint))
-                state.cooldown_until = monotonic() + cooldown + random.random()
+                state.cooldown_until = max(
+                    state.cooldown_until, monotonic() + cooldown + random.random()
+                )
 
             self._cv.notify_all()
 
@@ -342,7 +348,8 @@ def mask_url(url: str) -> str:
     try:
         parts = urlsplit(url)
         if not parts.scheme or not parts.netloc:
-            return url[:24] + ("..." if len(url) > 24 else "")
+            digest = hashlib.sha256(url.encode("utf-8", errors="replace")).hexdigest()[:8]
+            return f"rpc:{digest}"
 
         host = parts.hostname or ""
         if ":" in host:  # Bracket IPv6 literals in displayed URLs.
@@ -373,11 +380,13 @@ def safe_rpc_error(message: object, node: str) -> str:
         resource = parts.netloc + parts.path
         if parts.query:
             resource += "?" + parts.query
-        for value in (node, resource):
+        request_target = parts.path + ("?" + parts.query if parts.query else "")
+        for value in (node, resource, request_target if len(request_target) > 1 else ""):
             if value:
                 text = text.replace(value, masked)
         # Some providers echo only an API token, not the URL containing it.
         credentials = [parts.username, parts.password]
+        credentials.extend(segment for segment in parts.path.split("/") if segment)
         credentials.extend(
             pair.partition("=")[2] for pair in parts.query.split("&") if "=" in pair
         )
@@ -454,6 +463,7 @@ class Writer:
 
     def _write_loop(self) -> None:
         buffered = 0
+        pending_done: List[str] = []
         last_flush = monotonic()
 
         with self.out_path.open("a", encoding="utf-8", buffering=1024 * 1024) as out_f, self.done_path.open(
@@ -479,30 +489,39 @@ class Writer:
 
                     # Mark success as done even when a zero balance is intentionally omitted.
                     # Output is flushed before the done index, so a crash cannot mark a record
-                    # completed before its result is durable.
+                    # completed before its result is flushed (fsynced with --fsync).
                     if result.ok:
-                        done_f.write(result.address + "\n")
+                        pending_done.append(result.address + "\n")
                     buffered += 1
+                    if buffered >= WRITER_FLUSH_EVERY_LINES:
+                        self._flush(out_f, done_f, pending_done)
+                        buffered = 0
+                        last_flush = monotonic()
 
                 now = monotonic()
-                if buffered >= WRITER_FLUSH_EVERY_LINES or now - last_flush >= WRITER_FLUSH_EVERY_SEC:
-                    self._flush(out_f, done_f)
-                    buffered = 0
+                if now - last_flush >= WRITER_FLUSH_EVERY_SEC:
+                    if buffered:
+                        self._flush(out_f, done_f, pending_done)
+                        buffered = 0
                     last_flush = now
 
                 if batch:
                     with self._lock:
                         self.written_records += len(batch)
 
-            self._flush(out_f, done_f)
+            self._flush(out_f, done_f, pending_done)
 
-    def _flush(self, out_f, done_f) -> None:
+    def _flush(self, out_f, done_f, pending_done: List[str]) -> None:
         out_f.flush()
         if self.fsync:
             os.fsync(out_f.fileno())
+        # Do not even write the index until output has been flushed; the
+        # index buffer could otherwise auto-flush independently.
+        done_f.writelines(pending_done)
         done_f.flush()
         if self.fsync:
             os.fsync(done_f.fileno())
+        pending_done.clear()
 
 
 class Stats:
@@ -524,18 +543,24 @@ class Stats:
             done = self.ok + self.errors
             elapsed = max(0.001, monotonic() - self.started_at)
             speed = done / elapsed
-            eta = (self.total - done) / speed if speed > 0 else None
+            eta = max(0, self.total - done) / speed if speed > 0 else None
             return done, self.ok, self.errors, speed, eta
+
+
+_HEX_QUANTITY = re.compile(r"0x[0-9a-fA-F]{1,64}\Z")
 
 
 def parse_rpc_item(item: object, address: str, node: Optional[str] = None) -> BalanceResult:
     if not isinstance(item, dict):
         return BalanceResult(address, None, None, "INVALID_RPC_ITEM", 0.0)
 
+    if "jsonrpc" in item and item["jsonrpc"] != "2.0":
+        return BalanceResult(address, None, None, "INVALID_RPC_VERSION", 0.0)
     if "error" in item:
         error = item.get("error")
         if isinstance(error, dict):
-            code = error.get("code")
+            raw_code = error.get("code")
+            code = raw_code if type(raw_code) is int else None
             message = str(error.get("message", "RPC_ERROR"))
             message = (safe_rpc_error(message, node) if node else message)[:300]
             return BalanceResult(address, None, None, f"RPC_ERROR[{code}]: {message}", 0.0)
@@ -548,13 +573,14 @@ def parse_rpc_item(item: object, address: str, node: Optional[str] = None) -> Ba
 
     try:
         # eth_getBalance returns an unsigned 256-bit JSON-RPC quantity.
-        if len(raw) < 3 or len(raw) > 66:
-            raise ValueError("out-of-range quantity")
+        if _HEX_QUANTITY.fullmatch(raw) is None:
+            raise ValueError("invalid quantity")
         wei = int(raw, 16)
         if not 0 <= wei < 2**256:
             raise ValueError("out-of-range balance")
     except ValueError:
-        return BalanceResult(address, None, None, f"BAD_HEX_BALANCE: {raw[:80]}", 0.0)
+        detail = safe_rpc_error(raw, node) if node else raw
+        return BalanceResult(address, None, None, f"BAD_HEX_BALANCE: {detail[:80]}", 0.0)
 
     # Decimal division uses the process-wide precision (28 digits by default),
     # which silently loses wei for large balances. Construct the exact value.
@@ -604,10 +630,12 @@ def _call_rpc_batch_once(
     # A single request uses standard JSON-RPC object form. This also lets a
     # rejected batch recursively split down to providers without batch support.
     request_payload = payload[0] if len(payload) == 1 else payload
-    response = get_session(user_agent).post(node, json=request_payload, timeout=timeout)
+    response = get_session(user_agent).post(
+        node, json=request_payload, timeout=timeout, allow_redirects=False
+    )
     status = response.status_code
-    if status >= 400:
-        snippet = safe_rpc_error(response.text[:240].replace("\n", " "), node)
+    if not 200 <= status < 300:
+        snippet = safe_rpc_error(response.text.replace("\n", " "), node)[:240]
         raise BatchTransportError(
             f"HTTP_{status}: {snippet}",
             rate_limited=status == 429,
@@ -617,26 +645,39 @@ def _call_rpc_batch_once(
 
     try:
         data = response.json()
-    except (ValueError, json.JSONDecodeError) as exc:
-        snippet = safe_rpc_error(response.text[:200].replace("\n", " "), node)
+    except ValueError as exc:
+        snippet = safe_rpc_error(response.text.replace("\n", " "), node)[:200]
         raise BatchTransportError(f"BAD_JSON: {snippet}") from exc
+
+    retry_after = _retry_after_seconds(response)
+
+    def parse_item(item: object, address: str) -> BalanceResult:
+        result = parse_rpc_item(item, address, node)
+        if result.error is not None:
+            result.retry_after = retry_after
+        return result
 
     if isinstance(data, dict):
         if len(addresses) == 1:
             # For an ordinary single JSON-RPC call, a per-request error is not
             # a batch-wide transport failure. Retry the item on another node.
             if type(data.get("id")) is int and data["id"] == 0:
-                return [parse_rpc_item(data, addresses[0], node)]
+                return [parse_item(data, addresses[0])]
             if "error" not in data:
                 return [BalanceResult(addresses[0], None, None, "MISSING_RPC_RESPONSE", 0.0)]
             # An error with a null/missing ID applies to the request as a whole.
         error = data.get("error")
         if isinstance(error, dict):
-            code = error.get("code")
+            raw_code = error.get("code")
+            code = raw_code if type(raw_code) is int else None
             message = safe_rpc_error(error.get("message", ""), node)[:200]
             raise BatchTransportError(
                 f"RPC_BATCH_ERROR[{code}]: {message}",
-                rate_limited=is_rate_limit_error(code, message),
+                rate_limited=(is_rate_limit_error(code, message) and not (
+                    len(addresses) > 1 and any(
+                        marker in message.lower() for marker in _BATCH_REJECTION_MARKERS
+                    ) and code != 429
+                )),
                 retry_after=_retry_after_seconds(response),
             )
         raise BatchTransportError("UNEXPECTED_JSON_OBJECT")
@@ -660,10 +701,18 @@ def _call_rpc_batch_once(
         if index in duplicate_ids:
             results.append(BalanceResult(address, None, None, "DUPLICATE_RPC_RESPONSE", 0.0))
         elif index in mapping:
-            results.append(parse_rpc_item(mapping[index], address, node))
+            results.append(parse_item(mapping[index], address))
         else:
             results.append(BalanceResult(address, None, None, "MISSING_RPC_RESPONSE", 0.0))
     return results
+
+
+_BATCH_REJECTION_MARKERS = (
+    "http_413", "payload too large", "request entity too large", "batch limit",
+    "too many requests in batch", "batch too large", "batch requests are not supported",
+    "batch requests not supported", "batch is not supported", "maximum batch size",
+    "batch not supported", "batching is not supported", "batch size limit",
+)
 
 
 def call_rpc_batch(
@@ -675,50 +724,61 @@ def call_rpc_batch(
     *,
     batch_limit: Optional[int] = None,
     on_split: Optional[Callable[[int], None]] = None,
+    stop_event: Optional[threading.Event] = None,
 ) -> List[BalanceResult]:
-    if batch_limit is not None and len(addresses) > batch_limit:
-        results: List[BalanceResult] = []
-        for start in range(0, len(addresses), batch_limit):
-            results.extend(
-                call_rpc_batch(
-                    node, addresses[start : start + batch_limit], timeout,
-                    user_agent, block_tag, on_split=on_split,
-                )
+    if not addresses:
+        return []
+    if batch_limit is not None and batch_limit < 1:
+        raise ValueError("batch_limit must be >= 1")
+    limit = batch_limit or len(addresses)
+    chunks = deque([(0, len(addresses))])
+    results: List[BalanceResult] = []
+    while chunks:
+        if stop_event is not None and stop_event.is_set():
+            break
+        start, end = chunks.popleft()
+        if end - start > limit:
+            chunks.appendleft((start + limit, end))
+            end = start + limit
+        chunk = addresses[start:end]
+        try:
+            current = _call_rpc_batch_once(node, chunk, timeout, user_agent, block_tag)
+            if len(current) != len(chunk) or any(
+                result.address != address for result, address in zip(current, chunk)
+            ):
+                raise BatchTransportError("INVALID_BATCH_RESPONSE_MAPPING")
+        except requests.RequestException as exc:
+            response = exc.response
+            status = response.status_code if response is not None else None
+            error = BatchTransportError(
+                f"HTTP_{status}" if status is not None else type(exc).__name__,
+                rate_limited=status == 429,
+                server_error=(isinstance(exc, (requests.Timeout, requests.ConnectionError))
+                              or (status is not None and 500 <= status <= 599)),
+                retry_after=_retry_after_seconds(response) if response is not None else None,
             )
-        return results
-
-    try:
-        return _call_rpc_batch_once(node, addresses, timeout, user_agent, block_tag)
-    except BatchTransportError as exc:
-        text = str(exc).lower()
-        split_candidate = (
-            len(addresses) > 1
-            and (
-                "http_413" in text
-                or "payload too large" in text
-                or "request entity too large" in text
-                or "batch limit" in text
-                or "too many requests in batch" in text
-                or "batch too large" in text
-                or "batch requests are not supported" in text
-                or "batch requests not supported" in text
-                or "batch is not supported" in text
-                or "maximum batch size" in text
-            )
-        )
-        if not split_candidate:
+            error.partial_results = results
+            raise error from exc
+        except BatchTransportError as exc:
+            text = str(exc).lower()
+            if (len(chunk) > 1 and not exc.rate_limited and not exc.server_error
+                    and any(marker in text for marker in _BATCH_REJECTION_MARKERS)):
+                if on_split is not None:
+                    on_split(len(chunk))
+                limit = min(limit, max(1, len(chunk) // 2))
+                chunks.appendleft((start, end))
+                continue
+            exc.partial_results = results
             raise
-
-        if on_split is not None:
-            on_split(len(addresses))
-        middle = len(addresses) // 2
-        left = call_rpc_batch(
-            node, addresses[:middle], timeout, user_agent, block_tag, on_split=on_split
-        )
-        right = call_rpc_batch(
-            node, addresses[middle:], timeout, user_agent, block_tag, on_split=on_split
-        )
-        return left + right
+        results.extend(current)
+        if chunks and any(
+            result.error is not None and is_rate_limit_error(None, result.error)
+            for result in current
+        ):
+            error = BatchTransportError("RPC_ITEM_RATE_LIMIT", rate_limited=True)
+            error.partial_results = results
+            raise error
+    return results
 
 
 def fetch_batch(
@@ -754,24 +814,31 @@ def fetch_batch(
         rate_limited = False
         server_error = False
         cooldown_hint: Optional[float] = None
-        request_failed = False
-
         try:
-            results = call_rpc_batch(
-                node, pending, timeout, user_agent, block_tag,
-                batch_limit=node_mgr.batch_limit(node),
-                on_split=lambda size: node_mgr.note_batch_rejected(node, size),
-            )
-            if len(results) != len(pending) or any(
-                result.address != address for result, address in zip(results, pending)
-            ):
-                raise BatchTransportError("INVALID_BATCH_RESPONSE_MAPPING")
-            latency_ms = (monotonic() - started) * 1000.0
+            transport_error: Optional[BatchTransportError] = None
+            try:
+                results = call_rpc_batch(
+                    node, pending, timeout, user_agent, block_tag,
+                    batch_limit=node_mgr.batch_limit(node),
+                    on_split=lambda size: node_mgr.note_batch_rejected(node, size),
+                    stop_event=stop_event,
+                )
+            except BatchTransportError as exc:
+                transport_error = exc
+                results = exc.partial_results
 
+            if len(results) > len(pending) or any(
+                result.address != address for result, address in zip(results, pending)
+            ) or (len(results) != len(pending) and transport_error is None
+                  and not stop_event.is_set()):
+                raise RuntimeError("INVALID_BATCH_RESPONSE_MAPPING")
+
+            latency_ms = (monotonic() - started) * 1000.0
+            masked_node = mask_url(node)
             retry_addresses: List[str] = []
             for result in results:
                 result.latency_ms = latency_ms
-                result.node = mask_url(node)
+                result.node = masked_node
                 result.attempts = attempt
                 if result.ok:
                     completed[result.address] = result
@@ -780,41 +847,24 @@ def fetch_batch(
                     retry_addresses.append(result.address)
                     last_error = result.error or "RPC_ITEM_ERROR"
                     last_errors[result.address] = last_error
+                    rate_limited |= is_rate_limit_error(None, last_error)
+                    if result.retry_after is not None:
+                        cooldown_hint = max(cooldown_hint or 0.0, result.retry_after)
 
-            # A response with *no* successful items is not a healthy endpoint:
-            # this includes RPC providers that return per-item rate-limit errors.
-            # Partial failures are retried elsewhere. Rate-limited partial
-            # responses also reduce concurrency to avoid repeated throttling.
-            node_ok = len(retry_addresses) < len(results)
-            rate_limited = any(
-                result.error is not None and is_rate_limit_error(None, result.error)
-                for result in results
-            )
-            pending = retry_addresses
-
-        except requests.HTTPError as exc:
-            request_failed = True
-            status = exc.response.status_code if exc.response is not None else None
-            rate_limited = status == 429
-            server_error = status is not None and 500 <= status <= 599
-            last_error = f"HTTP_{status}" if status else "HTTP_ERROR"
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            request_failed = True
-            server_error = True
-            last_error = type(exc).__name__
-        except BatchTransportError as exc:
-            request_failed = True
-            rate_limited = exc.rate_limited
-            server_error = exc.server_error
-            cooldown_hint = exc.retry_after
-            last_error = str(exc)[:300]
-        except Exception as exc:
-            request_failed = True
-            last_error = f"{type(exc).__name__}: {safe_rpc_error(exc, node)[:240]}"
-        finally:
-            if request_failed:
-                for address in pending:
+            unprocessed = pending[len(results):]
+            if transport_error is not None:
+                rate_limited |= transport_error.rate_limited
+                server_error = transport_error.server_error
+                if transport_error.retry_after is not None:
+                    cooldown_hint = max(cooldown_hint or 0.0, transport_error.retry_after)
+                last_error = str(transport_error)[:300]
+                for address in unprocessed:
                     last_errors[address] = last_error
+
+            node_ok = (transport_error is None and cooldown_hint is None
+                       and len(retry_addresses) < len(results))
+            pending = retry_addresses + unprocessed
+        finally:
             latency_ms = (monotonic() - started) * 1000.0
             node_mgr.release_node(
                 node,
@@ -826,7 +876,7 @@ def fetch_batch(
             )
 
         if pending and attempt < max_retries and not stop_event.is_set():
-            stop_event.wait(min(3.0, 0.15 * (2 ** (attempt - 1)) + random.uniform(0.05, 0.35)))
+            stop_event.wait(min(3.0, 0.15 * (2 ** min(attempt - 1, 5)) + random.uniform(0.05, 0.35)))
 
     # On an intentional shutdown, leave unresolved addresses absent from the
     # result list. They remain unfinished and will be retried on the next run.
@@ -872,6 +922,47 @@ def load_addresses(path: Path) -> List[str]:
     return addresses
 
 
+def repair_append_tail(path: Path, *, is_index: bool, fsync: bool) -> None:
+    """Repair only an unterminated last record left by an interrupted append."""
+    if not path.exists():
+        return
+    with path.open("r+b") as handle:
+        end = handle.seek(0, os.SEEK_END)
+        if not end:
+            return
+        handle.seek(-1, os.SEEK_END)
+        if handle.read(1) == b"\n":
+            return
+        pos = end
+        start = 0
+        while pos:
+            size = min(pos, 8192)
+            pos -= size
+            handle.seek(pos)
+            chunk = handle.read(size)
+            boundary = chunk.rfind(b"\n")
+            if boundary >= 0:
+                start = pos + boundary + 1
+                break
+        handle.seek(start)
+        try:
+            tail = handle.read().decode("utf-8")
+            valid = (Web3.is_address(tail.strip()) if is_index
+                     else isinstance(json.loads(tail), dict))
+        except (ValueError, TypeError):
+            valid = False
+        if valid:
+            handle.seek(end)
+            handle.write(b"\n")
+        else:
+            handle.truncate(start)
+        handle.flush()
+        if fsync:
+            os.fsync(handle.fileno())
+        logging.warning("Repaired unterminated record in %s (%s)", path,
+                        "added newline" if valid else "discarded incomplete tail")
+
+
 def load_done(out_path: Path, done_path: Path) -> Set[str]:
     # Read both sources. If a crash happened after flushing JSONL but before
     # flushing the index, the JSONL record still prevents duplicate output.
@@ -896,7 +987,7 @@ def load_done(out_path: Path, done_path: Path) -> Set[str]:
                     if (
                         obj.get("error") is None
                         and type(balance) is int
-                        and balance >= 0
+                        and 0 <= balance < 2**256
                         and isinstance(address, str)
                         and Web3.is_address(address)
                     ):
@@ -912,14 +1003,16 @@ def _fetch_chain_id(
     user_agent: str,
 ) -> int:
     payload = {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}
-    response = get_session(user_agent).post(node, json=payload, timeout=timeout)
-    if response.status_code >= 400:
+    response = get_session(user_agent).post(
+        node, json=payload, timeout=timeout, allow_redirects=False
+    )
+    if not 200 <= response.status_code < 300:
         raise RuntimeError(f"HTTP_{response.status_code}")
     try:
         data = response.json()
     except ValueError as exc:
         raise RuntimeError("BAD_JSON") from exc
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or data.get("jsonrpc", "2.0") != "2.0":
         raise RuntimeError("BAD_CHAIN_ID_RESPONSE")
     if type(data.get("id")) is not int or data["id"] != 1:
         raise RuntimeError("BAD_CHAIN_ID_RESPONSE_ID")
@@ -931,7 +1024,7 @@ def _fetch_chain_id(
             )
         raise RuntimeError(f"RPC_ERROR: {safe_rpc_error(err, node)[:160]}")
     raw = data.get("result")
-    if not isinstance(raw, str) or not raw.startswith("0x"):
+    if not isinstance(raw, str) or _HEX_QUANTITY.fullmatch(raw) is None:
         raise RuntimeError("BAD_CHAIN_ID_RESULT")
     try:
         chain_id = int(raw, 16)
@@ -981,8 +1074,8 @@ def preflight_nodes(
             counts[chain_id] = counts.get(chain_id, 0) + 1
         target_chain_id = max(counts, key=lambda cid: (counts[cid], -cid))
     else:
-        if expected_chain_id < 0:
-            raise SystemExit("--expected-chain-id must be >= 0")
+        if expected_chain_id <= 0:
+            raise SystemExit("--expected-chain-id must be > 0")
         target_chain_id = expected_chain_id
 
     accepted = [node for node in nodes if results.get(node) == target_chain_id]
@@ -1041,7 +1134,7 @@ def batched(items: Sequence[str], size: int) -> Iterator[List[str]]:
 
 
 def format_duration(seconds: Optional[float]) -> str:
-    if seconds is None or seconds < 0:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0:
         return "?"
     seconds_i = int(seconds)
     hours, rem = divmod(seconds_i, 3600)
@@ -1098,9 +1191,14 @@ def run(
     stop_event = threading.Event()
     node_mgr = NodeManager(nodes, per_node_limit=node_concurrency)
 
+    if not out_path.exists() and done_path.exists() and done_path.stat().st_size:
+        raise ValueError("Resume index exists but output is missing; restore output or use a fresh index")
+    repair_append_tail(out_path, is_index=False, fsync=fsync)
+    repair_append_tail(done_path, is_index=True, fsync=fsync)
     already_done = load_done(out_path, done_path)
     remaining = [address for address in addresses if address not in already_done]
     total = len(remaining)
+    del already_done
     stats = Stats(total)
     writer = Writer(
         out_path,
@@ -1131,8 +1229,15 @@ def run(
         logging.info("Nothing to do")
         return 0
 
+    shutdown_requested = False
+
     def request_stop(signum=None, frame=None) -> None:  # noqa: ARG001
-        if not stop_event.is_set():
+        # Signal handlers must not acquire locks or perform logging.
+        nonlocal shutdown_requested
+        shutdown_requested = True
+
+    def observe_stop() -> None:
+        if shutdown_requested and not stop_event.is_set():
             logging.warning("Shutdown requested; no new batches will be submitted")
             stop_event.set()
             node_mgr.wake_all()
@@ -1151,7 +1256,9 @@ def run(
 
     try:
         while (not exhausted and not stop_event.is_set()) or futures:
-            while not exhausted and not stop_event.is_set() and len(futures) < max_inflight:
+            observe_stop()
+            while (not exhausted and not stop_event.is_set() and not shutdown_requested
+                   and len(futures) < max_inflight):
                 try:
                     batch = next(batches)
                 except StopIteration:
@@ -1170,10 +1277,12 @@ def run(
                     )
                 )
 
+            observe_stop()
             if not futures:
                 break
 
             completed, futures = wait(futures, timeout=0.5, return_when=FIRST_COMPLETED)
+            observe_stop()
             for future in completed:
                 try:
                     results = future.result()
@@ -1183,8 +1292,9 @@ def run(
                     stop_event.set()
                     node_mgr.wake_all()
                     continue
-                stats.add(results)
-                writer.push(results, stop_event)
+                if results:
+                    writer.push(results, stop_event)
+                    stats.add(results)
 
             writer.raise_if_failed()
             now = monotonic()
@@ -1265,7 +1375,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["latest", "safe", "finalized", "pending"],
         help="Block tag used by eth_getBalance",
     )
-    parser.add_argument("--user-agent", default="eth-balance-checker/4.0")
+    parser.add_argument("--user-agent", default="eth-balance-checker/4.1")
     parser.add_argument(
         "--expected-chain-id",
         type=int,
@@ -1318,10 +1428,19 @@ def main() -> int:
         raise SystemExit("Output file and done index must be different files")
     if resolved_input in {resolved_output, resolved_done}:
         raise SystemExit("Input, output, and done index must be different files")
+    # Path.resolve detects symlinks, but not distinct hard links to one inode.
+    paths = (input_path, output_path, done_path)
+    for index, left in enumerate(paths):
+        for right in paths[index + 1:]:
+            if left.exists() and right.exists() and left.samefile(right):
+                raise SystemExit("Input, output, and done index must be different files")
 
     addresses = load_addresses(input_path)
     if not addresses:
         raise SystemExit("No valid Ethereum addresses found")
+
+    if not output_path.exists() and done_path.exists() and done_path.stat().st_size:
+        raise SystemExit("Resume index exists but output is missing; restore output or use a fresh index")
 
     # Validate local inputs before spending time on network preflight.
     if not args.skip_node_preflight:
@@ -1331,8 +1450,6 @@ def main() -> int:
             user_agent=args.user_agent,
             expected_chain_id=args.expected_chain_id,
         )
-    validate_args(args, len(nodes))
-
     return run(
         nodes=nodes,
         addresses=addresses,
